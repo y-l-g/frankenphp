@@ -135,6 +135,55 @@ func testPost(url string, body string, handler func(http.ResponseWriter, *http.R
 	return testRequest(req, handler, t)
 }
 
+type queuedSignalMetrics struct {
+	regularQueued chan struct{}
+	regularOnce   sync.Once
+	workerQueued  chan struct{}
+	workerOnce    sync.Once
+}
+
+func newQueuedSignalMetrics() *queuedSignalMetrics {
+	return &queuedSignalMetrics{
+		regularQueued: make(chan struct{}),
+		workerQueued:  make(chan struct{}),
+	}
+}
+
+func (m *queuedSignalMetrics) StartWorker(string)                       {}
+func (m *queuedSignalMetrics) ReadyWorker(string)                       {}
+func (m *queuedSignalMetrics) StopWorker(string, frankenphp.StopReason) {}
+func (m *queuedSignalMetrics) TotalWorkers(string, int)                 {}
+func (m *queuedSignalMetrics) TotalThreads(int)                         {}
+func (m *queuedSignalMetrics) StartRequest()                            {}
+func (m *queuedSignalMetrics) StopRequest()                             {}
+func (m *queuedSignalMetrics) StopWorkerRequest(string, time.Duration)  {}
+func (m *queuedSignalMetrics) StartWorkerRequest(string)                {}
+func (m *queuedSignalMetrics) Shutdown()                                {}
+func (m *queuedSignalMetrics) QueuedWorkerRequest(string) {
+	m.workerOnce.Do(func() { close(m.workerQueued) })
+}
+func (m *queuedSignalMetrics) DequeuedWorkerRequest(string) {}
+func (m *queuedSignalMetrics) QueuedRequest()               { m.regularOnce.Do(func() { close(m.regularQueued) }) }
+func (m *queuedSignalMetrics) DequeuedRequest()             {}
+
+type asyncRequestResult struct {
+	body       string
+	statusCode int
+}
+
+func runAsyncTestRequest(handler func(http.ResponseWriter, *http.Request), req *http.Request) <-chan asyncRequestResult {
+	done := make(chan asyncRequestResult, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		handler(w, req)
+		resp := w.Result()
+		body, _ := io.ReadAll(resp.Body)
+		done <- asyncRequestResult{body: string(body), statusCode: resp.StatusCode}
+	}()
+
+	return done
+}
+
 func TestMain(m *testing.M) {
 	flag.Parse()
 
@@ -532,6 +581,85 @@ func TestConnectionAbort_module(t *testing.T) { testConnectionAbort(t, &testOpti
 func TestConnectionAbort_worker(t *testing.T) {
 	testConnectionAbort(t, &testOptions{workerScript: "connection_status.php"})
 }
+
+func TestQueuedRequestCancel_module(t *testing.T) {
+	testQueuedRequestCancel(t, &testOptions{
+		nbParallelRequests: 1,
+		initOpts: []frankenphp.Option{
+			frankenphp.WithNumThreads(1),
+			frankenphp.WithMaxThreads(1),
+		},
+	}, func(m *queuedSignalMetrics) <-chan struct{} { return m.regularQueued })
+}
+
+func TestQueuedRequestCancel_worker(t *testing.T) {
+	testQueuedRequestCancel(t, &testOptions{
+		nbParallelRequests: 1,
+		requestOpts:        []frankenphp.RequestOption{frankenphp.WithWorkerName("queued-cancel")},
+		initOpts: []frankenphp.Option{
+			frankenphp.WithWorkers("queued-cancel", "testdata/queued-cancel.php", 1, frankenphp.WithWorkerMaxThreads(1)),
+			frankenphp.WithNumThreads(2),
+			frankenphp.WithMaxThreads(2),
+		},
+	}, func(m *queuedSignalMetrics) <-chan struct{} { return m.workerQueued })
+}
+
+func testQueuedRequestCancel(t *testing.T, opts *testOptions, queuedSignal func(*queuedSignalMetrics) <-chan struct{}) {
+	queueMetrics := newQueuedSignalMetrics()
+	opts.initOpts = append(opts.initOpts, frankenphp.WithMetrics(queueMetrics))
+
+	runTest(t, func(handler func(http.ResponseWriter, *http.Request), _ *httptest.Server, _ int) {
+		marker := filepath.Join(t.TempDir(), "started")
+		reqA := httptest.NewRequest(http.MethodGet, "http://example.com/queued-cancel.php?sleep=700", nil)
+		reqA.Header.Set(strings.Clone("Queue-Marker"), strings.Clone(marker))
+
+		doneA := runAsyncTestRequest(handler, reqA)
+
+		require.Eventually(t, func() bool {
+			_, err := os.Stat(marker)
+			return err == nil
+		}, time.Second, 10*time.Millisecond, "request A did not start")
+
+		reqB := httptest.NewRequest(http.MethodGet, "http://example.com/queued-cancel.php?sleep=10", nil)
+		ctx, cancel := context.WithCancel(reqB.Context())
+		reqB = reqB.WithContext(ctx)
+		doneB := runAsyncTestRequest(handler, reqB)
+
+		select {
+		case <-queuedSignal(queueMetrics):
+		case <-time.After(time.Second):
+			cancel()
+			require.FailNow(t, "request B did not enter the queue")
+		}
+
+		cancel()
+
+		var resultB asyncRequestResult
+		returnedPromptly := true
+		select {
+		case resultB = <-doneB:
+		case <-time.After(300 * time.Millisecond):
+			returnedPromptly = false
+		}
+
+		resultA := <-doneA
+		assert.Equal(t, http.StatusOK, resultA.statusCode)
+		assert.Equal(t, "done", resultA.body)
+
+		if !returnedPromptly {
+			resultB = <-doneB
+		}
+
+		require.True(t, returnedPromptly, "queued request did not return promptly after cancellation")
+		assert.Equal(t, 499, resultB.statusCode)
+		assert.Equal(t, "request canceled", resultB.body)
+
+		bodyC, respC := testGet("http://example.com/queued-cancel.php?sleep=1", handler, t)
+		assert.Equal(t, http.StatusOK, respC.StatusCode)
+		assert.Equal(t, "done", bodyC)
+	}, opts)
+}
+
 func testConnectionAbort(t *testing.T, opts *testOptions) {
 	testFinish := func(finish string) {
 		t.Run(fmt.Sprintf("finish=%s", finish), func(t *testing.T) {

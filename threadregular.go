@@ -169,6 +169,14 @@ func handleRequestWithRegularPHPThreads(ch contextHolder) error {
 			return nil
 		case scaleChan <- ch.frankenPHPContext:
 			// the request has triggered scaling, continue to wait for a thread
+		case <-ch.ctx.Done():
+			queuedRegularThreads.Add(-1)
+			metrics.DequeuedRequest()
+			metrics.StopRequest()
+
+			ch.frankenPHPContext.reject(ErrRequestCanceled)
+
+			return ErrRequestCanceled
 		case <-timeoutChan(maxWaitTime):
 			// the request has timed out stalling
 			queuedRegularThreads.Add(-1)

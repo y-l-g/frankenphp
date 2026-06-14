@@ -330,6 +330,14 @@ func (worker *worker) handleRequest(ch contextHolder) error {
 			return nil
 		case workerScaleChan <- ch.frankenPHPContext:
 			// the request has triggered scaling, continue to wait for a thread
+		case <-ch.ctx.Done():
+			worker.queuedRequests.Add(-1)
+			metrics.DequeuedWorkerRequest(worker.name)
+			metrics.StopWorkerRequest(worker.name, time.Since(ch.frankenPHPContext.startedAt))
+
+			ch.frankenPHPContext.reject(ErrRequestCanceled)
+
+			return ErrRequestCanceled
 		case <-timeoutChan(maxWaitTime):
 			// the request has timed out stalling
 			worker.queuedRequests.Add(-1)
