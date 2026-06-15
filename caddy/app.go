@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -60,10 +61,11 @@ type FrankenPHPApp struct {
 	// EXPERIMENTAL: MaxRequests sets the maximum number of requests a PHP thread handles before restarting (0 = unlimited)
 	MaxRequests int `json:"max_requests,omitempty"`
 
-	opts    []frankenphp.Option
-	metrics frankenphp.Metrics
-	ctx     context.Context
-	logger  *slog.Logger
+	opts             []frankenphp.Option
+	provisionOptions []frankenphp.Option
+	metrics          frankenphp.Metrics
+	ctx              context.Context
+	logger           *slog.Logger
 }
 
 var errIni = errors.New(`"php_ini" must be in the format: php_ini "<key>" "<value>"`)
@@ -81,8 +83,12 @@ func (f *FrankenPHPApp) Provision(ctx caddy.Context) error {
 	f.ctx = ctx
 	f.logger = ctx.Slogger()
 
-	// We have at least 7 hardcoded options
-	f.opts = make([]frankenphp.Option, 0, 7+len(options))
+	optionsMU.RLock()
+	optionsLen := len(options)
+	optionsMU.RUnlock()
+
+	// We have at least 9 hardcoded options
+	f.opts = make([]frankenphp.Option, 0, 9+optionsLen)
 
 	if httpApp, err := ctx.AppIfConfigured("http"); err == nil {
 		if httpApp.(*caddyhttp.App).Metrics != nil {
@@ -139,12 +145,26 @@ func (f *FrankenPHPApp) addModuleWorkers(workers ...workerConfig) ([]workerConfi
 	return workers, nil
 }
 
-func (f *FrankenPHPApp) Start() error {
-	repl := caddy.NewReplacer()
+func (f *FrankenPHPApp) resetAndAppendRegisteredExtensionOptions() {
+	if f.provisionOptions == nil {
+		f.provisionOptions = append([]frankenphp.Option{}, f.opts...)
+	}
+
+	f.opts = append(f.opts[:0], f.provisionOptions...)
 
 	optionsMU.RLock()
 	f.opts = append(f.opts, options...)
 	optionsMU.RUnlock()
+}
+
+func (f *FrankenPHPApp) Start() error {
+	repl := caddy.NewReplacer()
+
+	if err := f.validateWorkerFiles(repl); err != nil {
+		return err
+	}
+
+	f.resetAndAppendRegisteredExtensionOptions()
 
 	f.opts = append(f.opts,
 		frankenphp.WithContext(f.ctx),
@@ -178,8 +198,30 @@ func (f *FrankenPHPApp) Start() error {
 	return nil
 }
 
+func (f *FrankenPHPApp) validateWorkerFiles(repl *caddy.Replacer) error {
+	for _, w := range f.Workers {
+		fileName := repl.ReplaceKnown(w.FileName, "")
+
+		absFileName, err := filepath.EvalSymlinks(filepath.FromSlash(fileName))
+		if err != nil {
+			return fmt.Errorf("worker filename is invalid %q: %w", fileName, err)
+		}
+
+		absFileName, err = fastabs.FastAbs(absFileName)
+		if err != nil {
+			return fmt.Errorf("worker filename is invalid %q: %w", fileName, err)
+		}
+
+		if _, err := os.Stat(absFileName); err != nil {
+			return fmt.Errorf("worker file not found %q: %w", absFileName, err)
+		}
+	}
+
+	return nil
+}
+
 func (f *FrankenPHPApp) Stop() error {
-	if f.logger.Enabled(f.ctx, slog.LevelInfo) {
+	if f.logger != nil && f.logger.Enabled(f.ctx, slog.LevelInfo) {
 		f.logger.LogAttrs(f.ctx, slog.LevelInfo, "FrankenPHP stopped 🐘")
 	}
 
@@ -196,10 +238,6 @@ func (f *FrankenPHPApp) Stop() error {
 	f.MaxWaitTime = 0
 	f.MaxIdleTime = 0
 	f.MaxRequests = 0
-
-	optionsMU.Lock()
-	options = nil
-	optionsMU.Unlock()
 
 	return nil
 }
