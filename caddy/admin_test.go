@@ -391,8 +391,12 @@ func TestFailedReloadWithMissingWorkerFilePreservesExistingRuntime(t *testing.T)
 	r, err := http.NewRequest("POST", "http://localhost:2999/load", bytes.NewBufferString(invalidWorkerConfig))
 	assert.NoError(t, err)
 	r.Header.Set("Content-Type", "text/caddyfile")
-	resp := tester.AssertResponseCode(r, http.StatusBadRequest)
+	resp, err := http.DefaultClient.Do(r)
+	require.NoError(t, err)
 	defer func() { require.NoError(t, resp.Body.Close()) }()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Contains(t, string(body), "missing-worker-file.php")
 
 	tester.AssertGetResponse("http://localhost:"+testPort+"/worker-with-counter.php", http.StatusOK, "requests:2")
 }
