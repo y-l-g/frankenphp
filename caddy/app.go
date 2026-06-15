@@ -61,10 +61,11 @@ type FrankenPHPApp struct {
 	// EXPERIMENTAL: MaxRequests sets the maximum number of requests a PHP thread handles before restarting (0 = unlimited)
 	MaxRequests int `json:"max_requests,omitempty"`
 
-	opts    []frankenphp.Option
-	metrics frankenphp.Metrics
-	ctx     context.Context
-	logger  *slog.Logger
+	opts             []frankenphp.Option
+	provisionOptions []frankenphp.Option
+	metrics          frankenphp.Metrics
+	ctx              context.Context
+	logger           *slog.Logger
 }
 
 var errIni = errors.New(`"php_ini" must be in the format: php_ini "<key>" "<value>"`)
@@ -145,7 +146,11 @@ func (f *FrankenPHPApp) addModuleWorkers(workers ...workerConfig) ([]workerConfi
 }
 
 func (f *FrankenPHPApp) resetAndAppendRegisteredExtensionOptions() {
-	f.opts = f.opts[:0]
+	if f.provisionOptions == nil {
+		f.provisionOptions = append([]frankenphp.Option{}, f.opts...)
+	}
+
+	f.opts = append(f.opts[:0], f.provisionOptions...)
 
 	registeredExtensionOptionsMU.RLock()
 	f.opts = append(f.opts, registeredExtensionOptions...)

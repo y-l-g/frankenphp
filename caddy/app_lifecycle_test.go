@@ -44,12 +44,12 @@ func TestExtensionWorkerOptionsSurviveStartStopStartPreparation(t *testing.T) {
 
 	RegisterWorkers("test-extension-worker-start-stop-start", "../testdata/worker-with-counter.php", 1)
 
-	app := &FrankenPHPApp{}
+	app := &FrankenPHPApp{opts: []frankenphp.Option{frankenphp.WithContext(t.Context())}}
 	app.resetAndAppendRegisteredExtensionOptions()
-	require.Len(t, app.opts, 1)
+	require.Len(t, app.opts, 2)
 
 	require.NoError(t, app.Stop())
 	app.resetAndAppendRegisteredExtensionOptions()
-	require.Len(t, app.opts, 1)
+	require.Len(t, app.opts, 2)
 	require.Equal(t, 1, registeredExtensionOptionsLen())
 }
